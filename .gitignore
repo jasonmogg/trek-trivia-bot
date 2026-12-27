@@ -1,0 +1,6 @@
+# Private: phone number, group, Signal account keys and scores
+settings.env
+.env
+signal-data/
+data/
+__pycache__/
