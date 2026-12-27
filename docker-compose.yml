@@ -1,0 +1,24 @@
+services:
+  signal:
+    image: bbernhard/signal-cli-rest-api:latest
+    restart: unless-stopped
+    environment:
+      MODE: json-rpc
+      # Keep messages queued at Signal while the bot is restarting
+      JSON_RPC_RECEIVE_MODE: manual
+    ports:
+      # This computer only. The API has no password, so never open it to the network.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./signal-data:/home/.local/share/signal-cli
+  bot:
+    image: ${BOT_IMAGE:-trek-trivia-bot:latest}
+    build: .
+    restart: unless-stopped
+    depends_on: [signal]
+    env_file: settings.env
+    environment:
+      SIGNAL_API: http://signal:8080
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
