@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sqlite3
+from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -17,6 +18,7 @@ LETTERS = "ABCD"
 POINTS = {1: 1, 2: 2, 3: 3}
 LEVELS = {1: "Cadet", 2: "Lieutenant", 3: "Captain"}
 FIRST_BONUS = 1
+TOPIC_WEIGHTS = {"lore": 3}  # chance of each topic coming up; the others count as 1
 CLOCK_SLACK = 60  # seconds a player's phone clock may run behind ours
 ANSWER = re.compile(r"^\s*!?(?:answer\s+)?([a-d])\s*[).!]?\s*$", re.I)
 
@@ -38,12 +40,17 @@ def parse_time(value):
     return time(int(hour), int(minute))
 
 
+def key(question, options):
+    """Identifies a question. Some share their wording and differ only in the options."""
+    return question, frozenset(options)
+
+
 class Game:
     """Rules and scores. Knows nothing about Signal."""
 
     def __init__(self, db_path, questions, tz, question_time, reveal_time):
         self.tz, self.question_time, self.reveal_time = tz, question_time, reveal_time
-        self.questions = {q["q"]: q for q in questions}
+        self.questions = {key(q["q"], [q["answer"], *q["wrong"]]): q for q in questions}
         self.db = sqlite3.connect(db_path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(
@@ -74,12 +81,17 @@ class Game:
         return not self.db.execute("SELECT 1 FROM rounds WHERE day = ?", (day,)).fetchone()
 
     def pick(self):
-        """A random question among those asked the fewest times (no repeats until all used)."""
-        used = dict(self.db.execute("SELECT question, COUNT(*) FROM rounds GROUP BY question"))
-        fewest = min(used.get(q, 0) for q in self.questions)
-        question = self.questions[
-            random.choice([q for q in self.questions if used.get(q, 0) == fewest])
-        ]
+        """A random topic, then a random question from it. No repeats until all are used."""
+        used = Counter(key(r["question"], json.loads(r["options"]))
+                       for r in self.db.execute("SELECT question, options FROM rounds"))
+        fewest = min(used[k] for k in self.questions)
+        topics = defaultdict(list)
+        for k, q in self.questions.items():
+            if used[k] == fewest:
+                topics[q.get("topic", "lore")].append(q)
+        names = list(topics)
+        topic = random.choices(names, [TOPIC_WEIGHTS.get(n, 1) or 1e-9 for n in names])[0]
+        question = random.choice(topics[topic])
         options = [question["answer"], *question["wrong"]]
         random.shuffle(options)
         return {

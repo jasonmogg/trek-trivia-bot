@@ -110,8 +110,10 @@ account, and players' names and answers. Git ignores them. Never commit or share
 
 ## Changing things
 
-- **Questions:** edit `questions.json` (level 1-3, one answer, three wrong, optional note).
-  None repeats until all have been used.
+- **Questions:** there are over 3,300 in `questions.json`. Each has a level (1-3), one answer,
+  three wrong answers, and optionally a topic and a note. None repeats until all have been used.
+- **Topics:** the bot picks a topic, then a question from it. To see more or fewer of one, change
+  `TOPIC_WEIGHTS` in `bot.py`; 0 keeps a topic for last.
 - **After any change:** `docker compose up -d --build`
 - **Scores** are in `data/trivia.db`. Back that up; delete it to start over.
 - **Updates:** Signal connections stop working when too old. Every month or two run
@@ -120,3 +122,8 @@ account, and players' names and answers. Git ignores them. Never commit or share
 
 An unofficial fan project, not affiliated with Star Trek's owners or with Signal. It uses
 [signal-cli-rest-api](https://github.com/bbernhard/signal-cli-rest-api).
+
+Episode questions were generated from Wikipedia's episode lists (via
+[trekpedia](https://github.com/gnramsay/trekpedia)) and, for the series up to Enterprise, checked against a
+second source. Guest character questions come from the speaker names in [star-trek-lines](https://github.com/ohanessian/star-trek-lines).
+Newer series are covered up to mid-2023.
