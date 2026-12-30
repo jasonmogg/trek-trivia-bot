@@ -106,6 +106,9 @@ account, and players' names and answers. Git ignores them. Never commit or share
 - Reply `A`, `B`, `C` or `D`. The first answer is final. 🖖 = recorded, 🔒 = you already answered.
 - Message the bot privately with your letter to hide it from the group.
 - Cadet 1 point, Lieutenant 2, Captain 3, and +1 for the first correct answer.
+- Once every group member has answered, the bot posts the results and a new question straight away.
+  People who were invited but haven't joined don't count. If someone doesn't answer, results come
+  at the usual time.
 - `!scores`, `!month`, `!question`, `!help`
 
 ## Changing things

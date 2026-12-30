@@ -20,6 +20,7 @@ LEVELS = {1: "Cadet", 2: "Lieutenant", 3: "Captain"}
 FIRST_BONUS = 1
 TOPIC_WEIGHTS = {"lore": 3}  # chance of each topic coming up; the others count as 1
 CLOCK_SLACK = 60  # seconds a player's phone clock may run behind ours
+MIN_OPEN = timedelta(hours=3)  # a bonus question later than this before results stays open until tomorrow
 ANSWER = re.compile(r"^\s*!?(?:answer\s+)?([a-d])\s*[).!]?\s*$", re.I)
 
 HELP = (
@@ -27,7 +28,8 @@ HELP = (
     "• Reply A, B, C or D to answer. Your first answer is final.\n"
     "• To keep it secret, message me your letter privately.\n"
     "• Cadet = 1 point, Lieutenant = 2, Captain = 3. "
-    "First correct answer gets +1.\n\n"
+    "First correct answer gets +1.\n"
+    "• Once everyone has answered, I post the results and a new question.\n\n"
     "!scores – all-time leaderboard\n"
     "!month – this month's leaderboard\n"
     "!question – repeat the current question\n"
@@ -63,8 +65,14 @@ class Game:
             CREATE TABLE IF NOT EXISTS answers (
                 round_id INTEGER, player TEXT, letter TEXT, at REAL,
                 points INTEGER DEFAULT 0, PRIMARY KEY (round_id, player));
+            CREATE TABLE IF NOT EXISTS aliases (alias TEXT PRIMARY KEY, player TEXT);
             """
         )
+        if "early" not in [c["name"] for c in self.db.execute("PRAGMA table_info(rounds)")]:
+            self.db.execute("ALTER TABLE rounds ADD COLUMN early INTEGER DEFAULT 0")
+
+    def last_round(self):
+        return self.db.execute("SELECT * FROM rounds ORDER BY id DESC LIMIT 1").fetchone()
 
     def open_round(self):
         return self.db.execute(
@@ -72,7 +80,12 @@ class Game:
         ).fetchone()
 
     def question_due(self, now):
-        if self.open_round() or now.time() < self.question_time:
+        last = self.last_round()
+        if last and not last["closed"]:
+            return False
+        if last and last["early"]:  # everyone answered, so the next one follows straight away
+            return True
+        if now.time() < self.question_time:
             return False
         # Started late in the evening, after today's results time: wait for tomorrow.
         if self.reveal_time > self.question_time and now.time() >= self.reveal_time:
@@ -104,7 +117,8 @@ class Game:
 
     def start(self, picked, now):
         closes = datetime.combine(now.date(), self.reveal_time, self.tz)
-        if closes <= now:
+        last = self.last_round()
+        if closes <= now or last and last["early"] and closes - now < MIN_OPEN:
             closes = datetime.combine(
                 now.date() + timedelta(days=1), self.reveal_time, self.tz
             )
@@ -115,11 +129,18 @@ class Game:
              picked["level"], picked["note"], now.timestamp(), closes.timestamp()),
         )
 
-    def answer(self, player, name, letter, at):
+    def answer(self, player, name, letter, at, aliases=()):
         """Returns 'recorded', 'already', or None when there is nothing to answer."""
         rnd = self.open_round()
         if not rnd or not rnd["asked_at"] - CLOCK_SLACK <= at < rnd["closes_at"]:
             return None
+        previous = self.db.execute(
+            "SELECT closes_at FROM rounds WHERE id < ? ORDER BY id DESC LIMIT 1", (rnd["id"],)
+        ).fetchone()
+        if previous and at < previous["closes_at"]:
+            return None  # a late or repeated answer to the previous question
+        for alias in aliases:
+            self.db.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?)", (alias, player))
         self.db.execute(
             "INSERT INTO players VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
             (player, name),
@@ -129,6 +150,17 @@ class Game:
             (rnd["id"], player, letter.upper(), at),
         ).rowcount
         return "recorded" if added else "already"
+
+    def everyone_answered(self, rnd, members, own_number):
+        """`members` are phone numbers, or Signal ids for people who hide their number."""
+        answered = {r["alias"] for r in self.db.execute(
+            "SELECT alias FROM aliases JOIN answers ON answers.player = aliases.player"
+            " WHERE round_id = ?", (rnd["id"],))}
+        # The bot itself doesn't count, unless its account belongs to someone who plays.
+        owner_plays = self.db.execute(
+            "SELECT 1 FROM aliases WHERE alias = ?", (own_number,)).fetchone()
+        waiting_for = {m for m in members if m != own_number or owner_plays}
+        return bool(waiting_for) and waiting_for <= answered
 
     def results(self, rnd):
         """Who scored what in a round: list of (player id, name, points), fastest first."""
@@ -140,12 +172,14 @@ class Game:
         return [(r["player"], r["name"], base + (FIRST_BONUS if i == 0 else 0))
                 for i, r in enumerate(rows)]
 
-    def close(self, rnd, results):
+    def close(self, rnd, results, now):
         self.db.execute("BEGIN")
         for player, _, points in results:
             self.db.execute("UPDATE answers SET points = ? WHERE round_id = ? AND player = ?",
                             (points, rnd["id"], player))
-        self.db.execute("UPDATE rounds SET closed = 1 WHERE id = ?", (rnd["id"],))
+        self.db.execute(
+            "UPDATE rounds SET closed = 1, early = ?, closes_at = MIN(closes_at, ?) WHERE id = ?",
+            (now.timestamp() < rnd["closes_at"], now.timestamp(), rnd["id"]))
         self.db.execute("COMMIT")
 
     def leaderboard(self, month=None, extra=()):
@@ -179,13 +213,14 @@ def question_text(rnd, closes):
         f"({points} point{'s' if points > 1 else ''})\n\n"
         f"{rnd['question']}\n\n{options}\n\n"
         f"Reply with a letter here, or message me privately to keep it secret. "
-        f"Results at {closes}."
+        f"Results at {closes}, or as soon as everyone has answered."
     )
 
 
-def results_text(rnd, results, board):
+def results_text(rnd, results, board, early=False):
     answer = json.loads(rnd["options"])[LETTERS.index(rnd["correct"])]
-    lines = [f"🚀 Time's up! {rnd['question']}", "", f"✅ {rnd['correct']}) {answer}"]
+    opening = "🚀 Everyone has answered!" if early else "🚀 Time's up!"
+    lines = [f"{opening} {rnd['question']}", "", f"✅ {rnd['correct']}) {answer}"]
     if rnd["note"]:
         lines.append(rnd["note"])
     lines.append("")
@@ -230,6 +265,8 @@ class Bot:
         self.game, self.api, self.number, self.group_name = game, api, number, group_name
         self.group = None
         self.http = None
+        self.ready = False
+        self.lock = asyncio.Lock()
 
     async def call(self, method, path, body=None):
         timeout = aiohttp.ClientTimeout(total=60)
@@ -278,9 +315,11 @@ class Bot:
             return
         if answer:
             result = self.game.answer(
-                msg["player"], msg["name"], answer[1], msg["timestamp"] / 1000)
+                msg["player"], msg["name"], answer[1], msg["timestamp"] / 1000, msg["ids"])
             if result:
                 await self.react(msg, "🖖" if result == "recorded" else "🔒")
+            if result == "recorded" and self.ready:
+                await self.tick(datetime.now(self.game.tz))
             return
         if command == "!help":
             reply = HELP
@@ -296,16 +335,30 @@ class Bot:
 
     def render(self, rnd):
         closes = datetime.fromtimestamp(rnd["closes_at"], self.game.tz)
-        return question_text(rnd, closes.strftime("%I:%M %p").lstrip("0"))
+        when = closes.strftime("%I:%M %p").lstrip("0")
+        if closes.date() > datetime.now(self.game.tz).date():
+            when += " tomorrow"
+        return question_text(rnd, when)
+
+    async def all_answered(self, rnd):
+        def check():
+            return self.game.everyone_answered(rnd, self.group["members"], self.number)
+        # Look again with a fresh member list, in case someone has just joined.
+        return check() and await self.find_group() and check()
 
     async def tick(self, now):
         """Post results and/or a new question if it is time. Safe to call repeatedly."""
+        async with self.lock:
+            await self.advance(now)
+
+    async def advance(self, now):
         rnd = self.game.open_round()
-        if rnd and now.timestamp() >= rnd["closes_at"]:
+        early = bool(rnd) and now.timestamp() < rnd["closes_at"]
+        if rnd and (not early or await self.all_answered(rnd)):
             results = self.game.results(rnd)
             board = self.game.leaderboard(extra=results)
-            await self.send(self.group["id"], results_text(rnd, results, board))
-            self.game.close(rnd, results)
+            await self.send(self.group["id"], results_text(rnd, results, board, early))
+            self.game.close(rnd, results, now)
             log.info("Posted results")
         if self.game.question_due(now):
             self.game.start(self.game.pick(), now)
@@ -335,10 +388,14 @@ class Bot:
             await asyncio.sleep(5)
 
     async def schedule_forever(self):
+        checks = 0
         while True:
             try:
+                checks += 1
+                if self.group and checks % 30 == 0:  # every 10 minutes: who has joined or left?
+                    await self.find_group()
                 if self.group or await self.find_group():
-                    if not getattr(self, "ready", False):
+                    if not self.ready:
                         log.info("Playing in group %r", self.group["name"])
                         # Let answers sent while we were offline arrive before posting results.
                         await asyncio.sleep(15)
