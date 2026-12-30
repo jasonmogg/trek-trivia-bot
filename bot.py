@@ -18,7 +18,9 @@ LETTERS = "ABCD"
 POINTS = {1: 1, 2: 2, 3: 3}
 LEVELS = {1: "Cadet", 2: "Lieutenant", 3: "Captain"}
 FIRST_BONUS = 1
-TOPIC_WEIGHTS = {"lore": 3}  # chance of each topic coming up; the others count as 1
+EPISODE_SHARE = 0.25  # how many questions are about episodes; the rest are lore
+EPISODE_TOPICS = {"episode", "guest star", "character", "director"}
+SKIP_TOPICS = {"order", "odd one out", "season"}  # never asked; move one up to bring it back
 CLOCK_SLACK = 60  # seconds a player's phone clock may run behind ours
 MIN_OPEN = timedelta(hours=3)  # a bonus question later than this before results stays open until tomorrow
 ANSWER = re.compile(r"^\s*!?(?:answer\s+)?([a-d])\s*[).!]?\s*$", re.I)
@@ -94,17 +96,22 @@ class Game:
         return not self.db.execute("SELECT 1 FROM rounds WHERE day = ?", (day,)).fetchone()
 
     def pick(self):
-        """A random topic, then a random question from it. No repeats until all are used."""
+        """Mostly lore, now and then an episode question. Within each, no repeats until all are used."""
         used = Counter(key(r["question"], json.loads(r["options"]))
                        for r in self.db.execute("SELECT question, options FROM rounds"))
-        fewest = min(used[k] for k in self.questions)
-        topics = defaultdict(list)
+        lore, episodes = [], defaultdict(list)
         for k, q in self.questions.items():
-            if used[k] == fewest:
-                topics[q.get("topic", "lore")].append(q)
-        names = list(topics)
-        topic = random.choices(names, [TOPIC_WEIGHTS.get(n, 1) or 1e-9 for n in names])[0]
-        question = random.choice(topics[topic])
+            topic = q.get("topic", "lore")
+            if topic in EPISODE_TOPICS:
+                episodes[topic].append((used[k], q))
+            elif topic not in SKIP_TOPICS:
+                lore.append((used[k], q))
+        if episodes and (not lore or random.random() < EPISODE_SHARE):
+            pool = random.choice(list(episodes.values()))
+        else:
+            pool = lore
+        fewest = min(n for n, _ in pool)
+        question = random.choice([q for n, q in pool if n == fewest])
         options = [question["answer"], *question["wrong"]]
         random.shuffle(options)
         return {
@@ -115,10 +122,12 @@ class Game:
             "note": question.get("note", ""),
         }
 
-    def start(self, picked, now):
+    def start(self, picked, now, extra=False):
+        """`extra` questions come outside the daily schedule."""
         closes = datetime.combine(now.date(), self.reveal_time, self.tz)
         last = self.last_round()
-        if closes <= now or last and last["early"] and closes - now < MIN_OPEN:
+        extra = extra or last and last["early"]
+        if closes <= now or extra and closes - now < MIN_OPEN:
             closes = datetime.combine(
                 now.date() + timedelta(days=1), self.reveal_time, self.tz
             )
@@ -135,9 +144,11 @@ class Game:
         if not rnd or not rnd["asked_at"] - CLOCK_SLACK <= at < rnd["closes_at"]:
             return None
         previous = self.db.execute(
-            "SELECT closes_at FROM rounds WHERE id < ? ORDER BY id DESC LIMIT 1", (rnd["id"],)
+            "SELECT closes_at, early, (SELECT MAX(at) FROM answers WHERE round_id = rounds.id)"
+            " AS last_answer FROM rounds WHERE id < ? ORDER BY id DESC LIMIT 1", (rnd["id"],)
         ).fetchone()
-        if previous and at < previous["closes_at"]:
+        if previous and at < (previous["last_answer"] + 1 if previous["early"]
+                              else previous["closes_at"]):
             return None  # a late or repeated answer to the previous question
         for alias in aliases:
             self.db.execute("INSERT OR REPLACE INTO aliases VALUES (?, ?)", (alias, player))
@@ -257,6 +268,8 @@ def parse_envelope(envelope, own_number):
         "group": (data.get("groupInfo") or {}).get("groupId"),
         "text": text.strip(),
         "timestamp": data.get("timestamp") or envelope["timestamp"],
+        # When Signal's server got it. Phone clocks differ, so they can't decide who was first.
+        "received": envelope.get("serverReceivedTimestamp") or envelope["timestamp"],
     }
 
 
@@ -266,6 +279,7 @@ class Bot:
         self.group = None
         self.http = None
         self.ready = False
+        self.starting = False  # post a question on start if none is open
         self.lock = asyncio.Lock()
 
     async def call(self, method, path, body=None):
@@ -315,7 +329,7 @@ class Bot:
             return
         if answer:
             result = self.game.answer(
-                msg["player"], msg["name"], answer[1], msg["timestamp"] / 1000, msg["ids"])
+                msg["player"], msg["name"], answer[1], msg["received"] / 1000, msg["ids"])
             if result:
                 await self.react(msg, "🖖" if result == "recorded" else "🔒")
             if result == "recorded" and self.ready:
@@ -360,14 +374,17 @@ class Bot:
             await self.send(self.group["id"], results_text(rnd, results, board, early))
             self.game.close(rnd, results, now)
             log.info("Posted results")
-        if self.game.question_due(now):
-            self.game.start(self.game.pick(), now)
+        if self.game.open_round():
+            self.starting = False
+        if self.starting or self.game.question_due(now):
+            self.game.start(self.game.pick(), now, extra=self.starting)
             rnd = self.game.open_round()
             try:
                 await self.send(self.group["id"], self.render(rnd))
             except BaseException:
                 self.game.db.execute("DELETE FROM rounds WHERE id = ?", (rnd["id"],))
                 raise
+            self.starting = False
             log.info("Posted question: %s", rnd["question"])
 
     async def receive_forever(self):
@@ -399,7 +416,7 @@ class Bot:
                         log.info("Playing in group %r", self.group["name"])
                         # Let answers sent while we were offline arrive before posting results.
                         await asyncio.sleep(15)
-                        self.ready = True
+                        self.ready = self.starting = True
                     await self.tick(datetime.now(self.game.tz))
             except Exception as e:
                 log.warning("Will retry: %s", e)

@@ -62,8 +62,8 @@ read all your new Signal messages.
        docker compose logs -f bot
 
 The log should say "Playing in group". If it can't find the group, send a message
-in the group; the log lists every group it can see. If today's question time has already passed,
-it posts one straight away (unless results time has passed too).
+in the group; the log lists every group it can see. If no question is open,
+it posts one straight away, whatever the time. After that it keeps to the daily schedule.
 
 ## Running it on a desktop
 
@@ -113,10 +113,12 @@ account, and players' names and answers. Git ignores them. Never commit or share
 
 ## Changing things
 
-- **Questions:** there are over 3,300 in `questions.json`. Each has a level (1-3), one answer,
-  three wrong answers, and optionally a topic and a note. None repeats until all have been used.
-- **Topics:** the bot picks a topic, then a question from it. To see more or fewer of one, change
-  `TOPIC_WEIGHTS` in `bot.py`; 0 keeps a topic for last.
+- **Questions:** there are over 3,700 in `questions.json`. Each has a level (1-3), one answer,
+  three wrong answers, a topic and optionally a note.
+- **The mix:** about three in four questions are lore, and the rest are about episodes. Change
+  `EPISODE_SHARE` in `bot.py` to adjust it (0 for lore only). `SKIP_TOPICS` lists topics that are
+  never asked. Lore repeats only once every lore question has been used, and each episode topic
+  works the same way.
 - **After any change:** `docker compose up -d --build`
 - **Scores** are in `data/trivia.db`. Back that up; delete it to start over.
 - **Updates:** Signal connections stop working when too old. Every month or two run
