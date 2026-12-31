@@ -1,7 +1,7 @@
 # Star Trek trivia bot for Signal
 
-Posts a multiple-choice question every day, collects answers, then posts the
-answer and leaderboard in the evening.
+Keeps a multiple-choice question open at all times. Every morning and evening it posts the
+answer, the leaderboard and the next question.
 
 **On Windows:** double-click `setup.cmd`. It asks for the bot's phone number, installs Docker, registers the number, creates
 the Signal group, invites people and starts the bot. Run it again if it stops partway, or to
@@ -63,7 +63,8 @@ read all your new Signal messages.
 
 The log should say "Playing in group". If it can't find the group, send a message
 in the group; the log lists every group it can see. If no question is open,
-it posts one straight away, whatever the time. After that it keeps to the daily schedule.
+it posts one straight away, whatever the time. After that, results and a new question come at both
+times in `settings.env`.
 
 ## Running it on a desktop
 
@@ -113,7 +114,7 @@ account, and players' names and answers. Git ignores them. Never commit or share
 
 ## Changing things
 
-- **Questions:** there are over 3,700 in `questions.json`. Each has a level (1-3), one answer,
+- **Questions:** there are over 4,200 in `questions.json`. Each has a level (1-3), one answer,
   three wrong answers, a topic and optionally a note.
 - **The mix:** about three in four questions are lore, and the rest are about episodes. Change
   `EPISODE_SHARE` in `bot.py` to adjust it (0 for lore only). `SKIP_TOPICS` lists topics that are

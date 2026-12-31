@@ -22,7 +22,7 @@ EPISODE_SHARE = 0.25  # how many questions are about episodes; the rest are lore
 EPISODE_TOPICS = {"episode", "guest star", "character", "director"}
 SKIP_TOPICS = {"order", "odd one out", "season"}  # never asked; move one up to bring it back
 CLOCK_SLACK = 60  # seconds a player's phone clock may run behind ours
-MIN_OPEN = timedelta(hours=3)  # a bonus question later than this before results stays open until tomorrow
+MIN_OPEN = timedelta(hours=3)  # with less time than this before the next results, a question runs on to the ones after
 ANSWER = re.compile(r"^\s*!?(?:answer\s+)?([a-d])\s*[).!]?\s*$", re.I)
 
 HELP = (
@@ -73,27 +73,10 @@ class Game:
         if "early" not in [c["name"] for c in self.db.execute("PRAGMA table_info(rounds)")]:
             self.db.execute("ALTER TABLE rounds ADD COLUMN early INTEGER DEFAULT 0")
 
-    def last_round(self):
-        return self.db.execute("SELECT * FROM rounds ORDER BY id DESC LIMIT 1").fetchone()
-
     def open_round(self):
         return self.db.execute(
             "SELECT * FROM rounds WHERE closed = 0 ORDER BY id DESC LIMIT 1"
         ).fetchone()
-
-    def question_due(self, now):
-        last = self.last_round()
-        if last and not last["closed"]:
-            return False
-        if last and last["early"]:  # everyone answered, so the next one follows straight away
-            return True
-        if now.time() < self.question_time:
-            return False
-        # Started late in the evening, after today's results time: wait for tomorrow.
-        if self.reveal_time > self.question_time and now.time() >= self.reveal_time:
-            return False
-        day = now.date().isoformat()
-        return not self.db.execute("SELECT 1 FROM rounds WHERE day = ?", (day,)).fetchone()
 
     def pick(self):
         """Mostly lore, now and then an episode question. Within each, no repeats until all are used."""
@@ -122,15 +105,14 @@ class Game:
             "note": question.get("note", ""),
         }
 
-    def start(self, picked, now, extra=False):
-        """`extra` questions come outside the daily schedule."""
-        closes = datetime.combine(now.date(), self.reveal_time, self.tz)
-        last = self.last_round()
-        extra = extra or last and last["early"]
-        if closes <= now or extra and closes - now < MIN_OPEN:
-            closes = datetime.combine(
-                now.date() + timedelta(days=1), self.reveal_time, self.tz
-            )
+    def next_results(self, now):
+        """The first question or results time that leaves long enough to answer."""
+        times = [datetime.combine(now.date() + timedelta(days=d), t, self.tz)
+                 for d in range(3) for t in (self.question_time, self.reveal_time)]
+        return min(t for t in times if t.timestamp() - now.timestamp() >= MIN_OPEN.total_seconds())
+
+    def start(self, picked, now):
+        closes = self.next_results(now)
         self.db.execute(
             "INSERT INTO rounds (day, question, options, correct, level, note, asked_at, closes_at)"
             " VALUES (?,?,?,?,?,?,?,?)",
@@ -279,7 +261,6 @@ class Bot:
         self.group = None
         self.http = None
         self.ready = False
-        self.starting = False  # post a question on start if none is open
         self.lock = asyncio.Lock()
 
     async def call(self, method, path, body=None):
@@ -374,17 +355,14 @@ class Bot:
             await self.send(self.group["id"], results_text(rnd, results, board, early))
             self.game.close(rnd, results, now)
             log.info("Posted results")
-        if self.game.open_round():
-            self.starting = False
-        if self.starting or self.game.question_due(now):
-            self.game.start(self.game.pick(), now, extra=self.starting)
+        if not self.game.open_round():  # there is always a question open
+            self.game.start(self.game.pick(), now)
             rnd = self.game.open_round()
             try:
                 await self.send(self.group["id"], self.render(rnd))
             except BaseException:
                 self.game.db.execute("DELETE FROM rounds WHERE id = ?", (rnd["id"],))
                 raise
-            self.starting = False
             log.info("Posted question: %s", rnd["question"])
 
     async def receive_forever(self):
@@ -416,7 +394,7 @@ class Bot:
                         log.info("Playing in group %r", self.group["name"])
                         # Let answers sent while we were offline arrive before posting results.
                         await asyncio.sleep(15)
-                        self.ready = self.starting = True
+                        self.ready = True
                     await self.tick(datetime.now(self.game.tz))
             except Exception as e:
                 log.warning("Will retry: %s", e)
